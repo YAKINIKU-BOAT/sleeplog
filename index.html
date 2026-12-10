@@ -517,6 +517,9 @@ function snoreFromWindows(s) {
 }
 
 function analyze(s) {
+  // マイクの音が届かなかった分(1分の音の大きさが MIC_SILENT_DB 以下)は「記録なし」。
+  // 物音0なので、そのままだと深い眠りに見えてしまう(12/8の夜の4時間50分)。12月10日に追加
+  const gap = s.samples.map((x) => x[1] <= MIC_SILENT_DB);
   const ev = s.samples.map(eventsOf);
   const heard = snoreFromWindows(s);
   const snore = snoreMinutes(ev).map((v, i) => v || (heard ? heard[i] : false));
@@ -536,10 +539,13 @@ function analyze(s) {
   // 基準の線は、いびきを外す前の物音で決める
   // (外してから決めると線が下がり、ふつうの寝返りまで目覚めに数えてしまうため)
   // 深い:前後5分で物音1秒以下(物音の多い夜は、その夜の静かなほうから3割まで)
-  const deepCut = Math.max(1, pct(around(ev, 5), 0.3));
+  // (記録なしの分は線を決めるのに使わない)
+  const live = (arr) => arr.filter((_, i) => !gap[i]);
+  const deepCut = Math.max(1, pct(live(around(ev, 5)), 0.3));
   // 目覚め:前後2分で物音10秒以上(物音の多い夜は、その夜の多いほうから1割まで)
-  const awakeCut = Math.max(10, pct(around(ev, 2), 0.9));
+  const awakeCut = Math.max(10, pct(live(around(ev, 2)), 0.9));
   const points = s.samples.map((x, i) => {
+    if (gap[i]) return { t: x[0], depth: null, stage: "none", snore: false, level: null };
     const stage = snore[i] ? "light" : near[i] >= awakeCut ? "awake" : wide[i] <= deepCut ? "deep" : "light";
     // グラフの高さ:深い=0.1、浅い=0.3〜0.8(物音が多いほど高く。いびきの分は0.5)、目覚め=1
     const depth = snore[i] ? 0.5 : stage === "awake" ? 1 : stage === "deep" ? 0.1 : 0.3 + 0.5 * Math.min(1, near[i] / awakeCut);
@@ -547,13 +553,13 @@ function analyze(s) {
   });
   const total = Math.max(1, Math.round((s.end - s.start) / 60000));
   // 最後の1分は半端なことがあるので、記録した時間を超えないようにする
-  const asleep = Math.min(total, points.filter((p) => p.stage !== "awake").length);
+  const asleep = Math.min(total, points.filter((p) => p.stage !== "awake" && p.stage !== "none").length);
   const deep = Math.min(asleep, points.filter((p) => p.stage === "deep").length);
   // 寝付いた時刻。いびきとみなした分も物音として数える
   // (寝付けずに何分もゴソゴソしていると、1分ごとの数ではいびきと見分けがつかないため)
   let onset = s.start;
   for (let i = 0; i + ONSET_MIN <= ev.length; i++) {
-    if (ev.slice(i, i + ONSET_MIN).every((e) => e <= ONSET_SEC)) { onset = Math.max(s.start, s.samples[i][0]); break; }
+    if (ev.slice(i, i + ONSET_MIN).every((e, k) => e <= ONSET_SEC && !gap[i + k])) { onset = Math.max(s.start, s.samples[i][0]); break; }
   }
   let wakes = 0;
   for (let i = 1; i < points.length; i++) if (points[i - 1].stage !== "awake" && points[i].stage === "awake") wakes++;
@@ -564,6 +570,7 @@ function analyze(s) {
     snoreHeard: !!heard,
     tapEra: s.samples.some((x) => x.length >= 10),
     deepRatio: asleep ? deep / asleep : 0,
+    gap: gap.filter(Boolean).length,
   };
 }
 
@@ -575,8 +582,19 @@ function depthChart(a, start, end, compact) {
   const y = (d) => T + (1 - d) * (H - T - B);
   const pts = a.points;
   if (!pts.length) return "";
-  let line = pts.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.depth).toFixed(1)).join(" ");
-  const area = line + " L" + x(pts[pts.length - 1].t).toFixed(1) + " " + y(0) + " L" + x(pts[0].t).toFixed(1) + " " + y(0) + " Z";
+  // 記録なしの分で区切って、続いている所ごとに塗る
+  const area = runsOf(pts, (p) => p.depth != null).map((seg) => {
+    const line = seg.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.depth).toFixed(1)).join(" ");
+    const last = seg[seg.length - 1], xe = x(Math.min(last.t + 60000, end)).toFixed(1);
+    return line + " L" + xe + " " + y(last.depth).toFixed(1) + " L" + xe + " " + y(0) + " L" + x(seg[0].t).toFixed(1) + " " + y(0) + " Z";
+  }).join(" ");
+  // 記録なし(マイクの音が届かなかった時間)は灰色の帯にする
+  let gaps = "";
+  runsOf(pts, (p) => p.depth == null).forEach((seg) => {
+    const x1 = x(seg[0].t), x2 = x(Math.min(seg[seg.length - 1].t + 60000, end));
+    gaps += `<rect x="${x1.toFixed(1)}" y="${T}" width="${Math.max(0.5, x2 - x1).toFixed(1)}" height="${(y(0) - T).toFixed(1)}" fill="#3a3f5c" opacity=".55"/>`;
+    if (!compact && x2 - x1 >= 44) gaps += `<text x="${((x1 + x2) / 2).toFixed(1)}" y="${(y(0.5) + 3).toFixed(1)}" text-anchor="middle">記録なし</text>`;
+  });
   const id = "g" + Math.random().toString(36).slice(2, 8);
   let grid = "";
   if (!compact) {
@@ -609,6 +627,7 @@ function depthChart(a, start, end, compact) {
       <stop offset="0" stop-color="#5b5bd6"/><stop offset=".55" stop-color="#9a6fd8"/><stop offset="1" stop-color="#f0a04b"/>
     </linearGradient></defs>
     ${grid}
+    ${gaps}
     <path d="${area}" fill="url(#${id})" opacity=".9"/>
     ${snore}
     ${taps}
@@ -617,16 +636,31 @@ function depthChart(a, start, end, compact) {
 
 function levelChart(a, start, end) {
   const W = 340, H = 90, L = 40, R = 6, T = 6, B = 20;
-  const lv = a.points.map((p) => p.level);
+  const lv = a.points.map((p) => p.level).filter((v) => v != null);
+  if (!lv.length) return "";
   const lo = Math.min(...lv), hi = Math.max(...lv, lo + 1);
   const x = (t) => L + ((t - start) / Math.max(1, end - start)) * (W - L - R);
   const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
-  const line = a.points.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.level).toFixed(1)).join(" ");
+  // 記録なしの分は線を切る
+  const line = runsOf(a.points, (p) => p.level != null)
+    .map((seg) => seg.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.level).toFixed(1)).join(" ")).join(" ");
   return `<svg viewBox="0 0 ${W} ${H}">
     <text x="0" y="${T + 8}">大</text><text x="0" y="${H - B}">小</text>
     ${hourTicks(start, end, x, H)}
     <path d="${line}" fill="none" stroke="#f0a04b" stroke-width="1"/>
   </svg>`;
+}
+
+// 並びを、条件に合う分が続いている所ごとに分ける
+function runsOf(arr, ok) {
+  const out = [];
+  let cur = null;
+  arr.forEach((p) => {
+    if (!ok(p)) { cur = null; return; }
+    if (!cur) { cur = []; out.push(cur); }
+    cur.push(p);
+  });
+  return out;
 }
 
 function hourTicks(start, end, x, H) {
@@ -743,6 +777,7 @@ function soundCounts(a) {
   const n = snoreSpans(a).length;
   const parts = [`いびき <b>${n}回</b>${n ? `(計${duration(a.snore)})` : ""}`];
   if (a.grind) parts.push(`歯ぎしり <b>${a.grind.length}回</b>`);
+  if (a.gap) parts.push(`記録なし <b>${duration(a.gap)}</b>`);
   return `<div class="counts">${parts.join("<span>・</span>")}</div>`;
 }
 
@@ -755,6 +790,11 @@ function snoreSpans(a) {
     else spans.push([p.t, p.t]);
   });
   return spans.map(([from, to]) => hm(from) + "〜" + hm(to + 60000));
+}
+
+// 記録なしの時間のかたまりを「3:39〜8:29」の形で並べる
+function gapSpans(a) {
+  return runsOf(a.points, (p) => p.stage === "none").map((seg) => hm(seg[0].t) + "〜" + hm(seg[seg.length - 1].t + 60000));
 }
 
 function showDetail(id) {
@@ -775,13 +815,14 @@ function showDetail(id) {
       <div class="stat"><div class="k">深い眠りの割合</div><div class="v">${Math.round(a.deepRatio * 100)}%</div></div>
       <div class="stat"><div class="k">${a.tapEra ? "目が覚めた回数(ボタン)" : "目覚めた回数"}</div><div class="v">${a.tapEra ? a.taps.length : a.wakes}回</div></div>
       <div class="stat wide"><div class="k">${a.snoreHeard ? "いびき(呼吸のリズムから判定した時間)" : "いびき(物音が何分も続いた時間)"}</div><div class="v">${duration(a.snore)}${a.snoreHeard && a.snore ? `<small>${snoreSpans(a).join("、")}</small>` : ""}</div></div>
+      ${a.gap ? `<div class="stat wide"><div class="k">記録なし(マイクの音が届かなかった時間)</div><div class="v">${duration(a.gap)}<small>${gapSpans(a).join("、")}</small></div></div>` : ""}
       ${a.grind ? `<div class="stat wide"><div class="k">歯ぎしりの候補(カチッという音が続いた回数)</div><div class="v">${a.grind.length}回${a.grind.length ? `<small>${a.grind.map(hm).join("、")}</small>` : ""}</div></div>` : ""}
     </div>
     <h2>眠りの深さ</h2>
     <div class="chart">${depthChart(a, s.start, s.end, false)}</div>
     <h2>物音の大きさ</h2>
     <div class="chart">${levelChart(a, s.start, s.end)}</div>
-    <p class="note">※ 物音の多さから推定した目安です。医療用の検査ではありません。<br>※ グラフの下の<span style="color:var(--snore)">緑の線</span>は、いびきとみなした時間です(目覚めには数えず、浅い眠りにしています)。横で寝ている人のいびきも数えてしまいます。${a.tapEra ? "<br>※ 目が覚めた回数は「目が覚めた」ボタンを押した回数です。グラフの目覚めは物音からの推定で、合わないことがあります。" : ""}${a.grind ? "<br>※ 歯ぎしりの候補は、寝返りなど大きく動いた時の音も数えることがあります。" : ""}</p>
+    <p class="note">※ 物音の多さから推定した目安です。医療用の検査ではありません。<br>※ グラフの下の<span style="color:var(--snore)">緑の線</span>は、いびきとみなした時間です(目覚めには数えず、浅い眠りにしています)。横で寝ている人のいびきも数えてしまいます。${a.tapEra ? "<br>※ 目が覚めた回数は「目が覚めた」ボタンを押した回数です。グラフの目覚めは物音からの推定で、合わないことがあります。" : ""}${a.grind ? "<br>※ 歯ぎしりの候補は、寝返りなど大きく動いた時の音も数えることがあります。" : ""}${a.gap ? "<br>※ 記録なし(グラフの灰色)は、アラームや通知などでマイクの音が届かなかった時間です。眠っていた時間・深い眠りの割合には数えていません。" : ""}</p>
     <div id="clipSection"></div>
     <button class="delete" id="deleteBtn">この記録を削除</button>`;
   $("#backBtn").addEventListener("click", () => show("historyView"));
@@ -1096,13 +1137,43 @@ function toast(msg) {
 // ---------- 記録 ----------
 // マイクの音量を0.08秒ごとに測り、1秒ごと・1分ごとにまとめる
 const rec = { on: false };
+// マイクの無音の見張り(12月10日に追加)。
+// iPhoneでほかの音(アラーム・通知・電話など)にマイクを取られると、マイクは「つながったまま無音」になり、
+// 前の見張り(音の仕組みが止まった・マイクが切れた)では気づけなかった(12/8の夜は3:39〜8:28の4時間50分が無音)。
+// 本物のマイクは静かな部屋でも完全な0にはならないので、0が MIC_SILENT_SEC 秒続いたら無音とみなし、
+// 警告を出して MIC_RETRY_SEC 秒おきにマイクを取り直す(画面をタップしたときも取り直す)。
+// 無音の秒は「部屋の静かなときの音」や物音の数に入れない。1分の音の大きさが MIC_SILENT_DB 以下の分は、詳細画面で「記録なし」にする
+const MIC_SILENT_SEC = 5, MIC_RETRY_SEC = 30, MIC_SILENT_DB = -150;
+const MIC_OPTS = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
+
+async function restartMic() {
+  if (!rec.on || rec.reconnecting) return;
+  rec.reconnecting = true;
+  rec.lastRetry = Date.now();
+  try {
+    rec.ctx.resume().catch(() => {});
+    const stream = await navigator.mediaDevices.getUserMedia(MIC_OPTS);
+    if (!rec.on) { stream.getTracks().forEach((t) => t.stop()); return; }
+    const source = rec.ctx.createMediaStreamSource(stream);
+    source.connect(rec.analyser);
+    if (rec.clipper) source.connect(rec.clipper.node);
+    try { rec.source.disconnect(); } catch {}
+    try { rec.stream.getTracks().forEach((t) => t.stop()); } catch {}
+    rec.stream = stream;
+    rec.source = source;
+    rec.zeroSince = null;
+    rec.micRestarts.push(Date.now());
+  } catch {
+    // 取り直せなかった(ほかのアプリがまだマイクを使っている、など)。次の機会にまた試す
+  } finally {
+    rec.reconnecting = false;
+  }
+}
 
 async function startRecording() {
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
+    stream = await navigator.mediaDevices.getUserMedia(MIC_OPTS);
   } catch (e) {
     awakeVideo.pause();
     alert("マイクが使えませんでした。\n\nマイクの使用を「許可」してください。許可のボタンが出ない場合は、「設定」アプリ →「アプリ」→「Safari」→「マイク」を確認してください。");
@@ -1117,7 +1188,8 @@ async function startRecording() {
 
   const now = Date.now();
   Object.assign(rec, {
-    on: true, stream, ctx, analyser, buf: new Float32Array(analyser.fftSize),
+    on: true, stream, source, ctx, analyser, buf: new Float32Array(analyser.fftSize),
+    zeroSince: null, lastRetry: 0, reconnecting: false, micRestarts: [],
     id: String(now), start: now, samples: [], recent: [], lastTick: now,
     sec: { start: now, sum: 0, n: 0, peak: -160 },
     min: { start: now, levels: [], events: THRESHOLDS.map(() => 0) },
@@ -1145,19 +1217,35 @@ function tick() {
 
   const track = rec.stream.getAudioTracks()[0];
   const stopped = rec.ctx.state !== "running" || !track || track.readyState === "ended";
-  $("#warn").style.display = stopped ? "block" : "none";
-  if (stopped) return;
+  if (stopped) { $("#warn").style.display = "block"; return; }
 
   rec.analyser.getFloatTimeDomainData(rec.buf);
   let sum = 0;
   for (let i = 0; i < rec.buf.length; i++) sum += rec.buf[i] * rec.buf[i];
   const db = 20 * Math.log10(Math.max(Math.sqrt(sum / rec.buf.length), 1e-8));
+  // マイクの無音の見張り(上の MIC_SILENT_SEC)
+  if (sum > 0 && !track.muted) rec.zeroSince = null;
+  else if (rec.zeroSince == null) rec.zeroSince = now;
+  const silent = rec.zeroSince != null && now - rec.zeroSince >= MIC_SILENT_SEC * 1000;
+  $("#warn").style.display = silent ? "block" : "none";
+  if (silent && now - rec.lastRetry >= MIC_RETRY_SEC * 1000) restartMic();
 
   const sec = rec.sec;
   sec.sum += db; sec.n++; sec.peak = Math.max(sec.peak, db);
   if (now - sec.start < 1000) return;
 
   const mean = sec.sum / sec.n;
+  // マイクが無音だった秒は、1分の音の大きさ・部屋の音・物音の数に入れない
+  // (混ぜると、無音が始まった1分の音の大きさが -114 のような半端な値になる。12/8の夜の3:38)
+  if (mean <= MIC_SILENT_DB) {
+    rec.min.silent = (rec.min.silent || 0) + 1;
+    rec.sec = { start: now, sum: 0, n: 0, peak: -160 };
+    if (now - rec.min.start >= 60000) {
+      pushMinute();
+      rec.min = { start: now, levels: [], events: THRESHOLDS.map(() => 0) };
+    }
+    return;
+  }
   // 「部屋の静かなときの音」= 直近2分のうち、静かなほうから2割の位置の音の大きさ
   rec.recent.push(mean);
   if (rec.recent.length > 120) rec.recent.shift();
@@ -1179,7 +1267,8 @@ function tick() {
 
 function pushMinute() {
   const m = rec.min;
-  const level = m.levels.reduce((a, b) => a + b, 0) / m.levels.length;
+  // 1分まるごと無音なら -160(詳細画面で「記録なし」になる)
+  const level = m.levels.length ? m.levels.reduce((a, b) => a + b, 0) / m.levels.length : -160;
   const row = [m.start, Math.round(level * 10) / 10];
   THRESHOLDS.forEach((d, k) => { row[SAMPLE_COL[d]] = m.events[k]; });
   const c = rec.clipper;
@@ -1196,6 +1285,7 @@ function pushMinute() {
 function currentSession() {
   const s = { id: rec.id, start: rec.start, end: Date.now(), samples: rec.samples, note: rec.note };
   if (rec.wakeTaps.length) s.wakeTaps = [...rec.wakeTaps];
+  if (rec.micRestarts && rec.micRestarts.length) s.micRestarts = [...rec.micRestarts]; // マイクを取り直した時刻(確かめる用)
   return s;
 }
 
@@ -1469,6 +1559,7 @@ document.addEventListener("visibilitychange", () => {
 $("#night").addEventListener("click", () => {
   if (!rec.on) return;
   rec.ctx.resume().catch(() => {});
+  if (rec.zeroSince != null) restartMic();
   startAwakeVideo();
 });
 
