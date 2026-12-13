@@ -120,6 +120,10 @@
   .clip .row .kind.snore { color: var(--snore); }
   .clip .row .kind.grind { color: var(--awake); }
   .clip .row .kind.other { color: var(--sub); }
+  /* 緑の線(いびきの時間)に重なる録音の目印。音の形の札は参考なので小さく(12月13日に変更) */
+  .clip .row .inline { display: inline-block; font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 10px; margin-left: 8px; background: var(--snore); color: #0f1226; }
+  .clip .row .shape { display: block; font-size: 11px; color: var(--sub); margin-top: 3px; }
+  .clip .row .shape .kind { font-size: 11px; padding: 0 6px; margin-left: 4px; opacity: .8; }
 
   /* 朝のひとこと・要因タグ */
   .card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 16px; }
@@ -840,7 +844,7 @@ function showDetail(id) {
   renderNote(s);
   renderTaps(s);
   show("detailView");
-  renderClips(s.id, s);
+  renderClips(s.id, s, a);
 }
 
 // 夜中に「目が覚めた」を押した時刻を並べる(押さなかった夜は何も出さない)。押し間違いは × で消せる
@@ -879,7 +883,8 @@ function renderTaps(s) {
 
 // その夜の録音を一覧にする(録音が無い夜は何も出さない)
 let clipUrls = [];
-async function renderClips(sessionId, s) {
+// a はその夜の判定。録音が緑の線(いびきの時間)に重なるかを見るため(12月13日に追加)
+async function renderClips(sessionId, s, a) {
   clipUrls.forEach((u) => URL.revokeObjectURL(u));
   clipUrls = [];
   let clips;
@@ -887,20 +892,30 @@ async function renderClips(sessionId, s) {
   const box = $("#clipSection");
   if (!box || !clips.length) return;
   const kinds = clips.map((c) => { try { return clipKind(c, s); } catch { return []; } });
-  const cnt = (k) => kinds.filter((x) => x.includes(k)).length;
+  // 緑の線の時間。録音(前後10秒)が少しでも重なれば「いびきの時間」の目印を付ける
+  const pts = a ? a.points : [];
+  const lines = [];
+  pts.forEach((p, i) => {
+    if (!p.snore) return;
+    const t2 = i + 1 < pts.length ? pts[i + 1].t : p.t + 60000;
+    if (lines.length && lines[lines.length - 1][1] >= p.t) lines[lines.length - 1][1] = t2;
+    else lines.push([p.t, t2]);
+  });
+  const onLine = (c) => lines.some(([f, t]) => c.t < t && c.t + (CLIP_PRE + CLIP_POST) * 1000 > f);
   box.innerHTML = `<h2>録音(${clips.length}件)</h2>
-    <p class="note" style="margin-top:0">いびき ${cnt("いびき")}件・歯ぎしり ${cnt("歯ぎしり")}件・その他 ${kinds.filter((x) => !x.length).length}件<br>大きな物音がしたときの前後10秒です。小さな音も聞こえるよう、音量を上げて保存しています。録音は${CLIP_KEEP_DAYS}日たつと自動で消えます。<br>※ 見分けは録音1件ずつの音の形からの目安です。小さいいびき・短いいびきは「その他」に入ることが多く、大きな寝返りや起きた時の音が「歯ぎしり」に入ることがあります。</p>`;
+    <p class="note" style="margin-top:0">いびきの時間はグラフの<span style="color:var(--snore)">緑の線</span>で見ます。録音は確かめる用です。緑の線に重なる録音には「いびきの時間」と出ます。<br>大きな物音がしたときの前後10秒です。小さな音も聞こえるよう、音量を上げて保存しています。録音は${CLIP_KEEP_DAYS}日たつと自動で消えます。<br>※ 「音の形」は録音1件ずつからの参考です。小さいいびき・短いいびきは「その他」に入ることが多く、大きな寝返りや起きた時の音が「歯ぎしり」に入ることがあります。</p>`;
   clips.forEach((c, i) => {
     const kind = kinds[i];
-    const tags = kind.length
+    const mark = onLine(c) ? `<span class="inline">いびきの時間</span>` : "";
+    const tags = `<span class="shape">音の形${kind.length
       ? kind.map((k) => `<span class="kind ${k === "いびき" ? "snore" : "grind"}">${k}</span>`).join("")
-      : `<span class="kind other">その他</span>`;
+      : `<span class="kind other">その他</span>`}</span>`;
     const file = new File([c.wav], `SleepLog_${c.id}.wav`, { type: "audio/wav" });
     const url = URL.createObjectURL(file);
     clipUrls.push(url);
     const el = document.createElement("div");
     el.className = "clip";
-    el.innerHTML = `<div class="row"><div><b>${hm(c.t + CLIP_PRE * 1000)}</b>${tags}</div><button class="share">送る</button></div>
+    el.innerHTML = `<div class="row"><div><b>${hm(c.t + CLIP_PRE * 1000)}</b>${mark}${tags}</div><button class="share">送る</button></div>
       <audio controls preload="none" src="${url}"></audio>`;
     el.querySelector(".share").addEventListener("click", async () => {
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
