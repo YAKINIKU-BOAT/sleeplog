@@ -188,7 +188,8 @@
     <div class="moon">🌙</div>
     <p>寝る前に「おやすみ」を押してください</p>
   </div>
-  <details class="card" id="preTagBox">
+  <!-- 「今夜のこと」は12月13日から出さない(使っていなかったため。ユーザー「一旦消して」)。戻すときは hidden を外し、下の SHOW_NOTES を true に -->
+  <details class="card" id="preTagBox" hidden>
     <summary><h3>今夜のこと<span class="arrow">▸</span></h3><div class="picked" id="prePicked"></div></summary>
     <p class="note" style="margin:8px 0 0">当てはまるものだけ押してください(選ばなくても始められます)。部屋のことは前の夜と同じにしてあるので、変わったところだけ直してください。朝や後からも直せます。</p>
     <div id="preTags"></div>
@@ -501,7 +502,8 @@ function grindTimes(s) {
 }
 
 // 一晩中の見分けで、いびきとみなす分を true にする。列が無い記録は null
-function snoreFromWindows(s) {
+// skipGrind:歯ぎしりの10秒があった分のいびきの10秒を数えない(線・いびきの時間に使う)
+function snoreFromWindows(s, skipGrind) {
   const rows = s.samples;
   if (!rows.some((x) => x.length >= 13)) return null;
   const mask = rows.map(() => false);
@@ -510,7 +512,10 @@ function snoreFromWindows(s) {
     if (from >= 0 && wins >= SNORE_MIN_WINS) for (let k = from; k <= last; k++) mask[k] = true;
   };
   rows.forEach((x, i) => {
-    const w = x.length >= 13 ? x[10] : 0;
+    // 歯ぎしりの10秒があった分は、いびきの10秒を数えない(12月13日に追加)。
+    // 歯ぎしりの規則的なカチッを、いびきの繰り返しと取り違えて線が出ていた(12/9の夜 5:46、12/12の夜 6:28。どちらも聞き取りで歯ぎしり)。
+    // 聞き取りで、いびきと歯ぎしりが同時だったことは一度も無い(ユーザー)。
+    const w = x.length >= 13 && !(skipGrind && x[11] >= 1) ? x[10] : 0;
     if (w < 1) return;
     if (from < 0 || i - last > SNORE_JOIN + 1) { close(); from = i; wins = 0; }
     last = i;
@@ -525,8 +530,12 @@ function analyze(s) {
   // 物音0なので、そのままだと深い眠りに見えてしまう(12/8の夜の4時間50分)。12月10日に追加
   const gap = s.samples.map((x) => x[1] <= MIC_SILENT_DB);
   const ev = s.samples.map(eventsOf);
-  const heard = snoreFromWindows(s);
-  const snore = snoreMinutes(ev).map((v, i) => v || (heard ? heard[i] : false));
+  // 緑の線・いびきの時間は、歯ぎしりの分を外したもの(heard)。
+  // 眠りの深さの判定は、外す前のもの(heardAll)のまま(12月13日)。外すと、歯ぎしりの分が物音の多さで目覚めに数え直され、
+  // 目覚めが増える夜があった(48晩中、目覚めの分が増えたのは32分。答えが無いので、深さの判定は別に考える)
+  const heard = snoreFromWindows(s, true);
+  const heardAll = snoreFromWindows(s, false);
+  const snore = snoreMinutes(ev).map((v, i) => v || (heardAll ? heardAll[i] : false));
   // いびきの分の物音は、まわりの分の目覚め・深さの判定にも入れない
   const ev2 = ev.map((e, i) => (snore[i] ? 0 : e));
   // 前後 r 分の物音の秒数の合計
@@ -841,7 +850,7 @@ function showDetail(id) {
       })
       .catch(() => alert("削除できませんでした。もう一度お試しください。"));
   });
-  renderNote(s);
+  if (SHOW_NOTES) renderNote(s);
   renderTaps(s);
   show("detailView");
   renderClips(s.id, s, a);
@@ -1043,6 +1052,9 @@ function tagPicker(box, selected, onChange) {
 
 // 寝る前のタグ。部屋のタグだけ、タグを付けたいちばん新しい夜から引き継ぐ
 let tonightTags = [];
+// 「今夜のこと」「朝のひとこと」を出すか(12月13日から出さない。いびき・歯ぎしりを見るアプリとして使うため)。
+// 出さない間は、新しい夜にタグを保存しない(前の夜のタグが見えないまま引き継がれ続けるのを防ぐ)。前の夜に保存したものは消さない
+const SHOW_NOTES = false;
 function renderPreTags() {
   const prev = sessions.find((s) => s.note && Array.isArray(s.note.tags));
   tonightTags = prev ? prev.note.tags.filter((t) => ROOM_TAGS.includes(t)) : [];
@@ -1208,7 +1220,7 @@ async function startRecording() {
     id: String(now), start: now, samples: [], recent: [], lastTick: now,
     sec: { start: now, sum: 0, n: 0, peak: -160 },
     min: { start: now, levels: [], events: THRESHOLDS.map(() => 0) },
-    clipper: null, note: { tags: [...tonightTags] }, wakeTaps: [],
+    clipper: null, note: SHOW_NOTES ? { tags: [...tonightTags] } : undefined, wakeTaps: [],
   });
   $("#wakeMsg").textContent = "";
   // カチッを数えるため、録音がオフでも音の取り込みは動かす(録音はしない)
